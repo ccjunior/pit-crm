@@ -427,6 +427,9 @@ namespace PitCrm.Infrastructure.Persistence.Migrations
                            activity."OccurredAtUtc", 'Vínculo legado sem organização, proposta ou ator correspondente.'
                     FROM "CommercialActivities" activity
                     WHERE NOT EXISTS (
+                        SELECT 1 FROM "Organizations" organization
+                        WHERE organization."Id" = activity."OrganizationId")
+                       OR NOT EXISTS (
                         SELECT 1 FROM "CommercialRequests" request
                         WHERE request."OrganizationId" = activity."OrganizationId"
                           AND request."Id" = activity."CommercialRequestId")
@@ -439,6 +442,9 @@ namespace PitCrm.Infrastructure.Persistence.Migrations
                     WITH valid AS (
                         SELECT activity.* FROM "CommercialActivities" activity
                         WHERE EXISTS (
+                            SELECT 1 FROM "Organizations" organization
+                            WHERE organization."Id" = activity."OrganizationId")
+                          AND EXISTS (
                             SELECT 1 FROM "CommercialRequests" request
                             WHERE request."OrganizationId" = activity."OrganizationId"
                               AND request."Id" = activity."CommercialRequestId")
@@ -471,6 +477,184 @@ namespace PitCrm.Infrastructure.Persistence.Migrations
                     GROUP BY event."OrganizationId", event."CommercialRequestId"
                     ON CONFLICT ("OrganizationId", "CommercialRequestId") DO UPDATE
                     SET "LastSequence" = GREATEST("ProposalEventSequences"."LastSequence", EXCLUDED."LastSequence");
+
+                    -- Reconcile each legacy row by organization/request and source ID, not only totals.
+                    -- The two destination sets must be an exact, disjoint partition of the source set.
+                    IF EXISTS (
+                        (SELECT activity."Id", activity."OrganizationId", activity."CommercialRequestId"
+                         FROM "CommercialActivities" activity
+                         EXCEPT
+                         SELECT destination."SourceId", destination."OrganizationId", destination."CommercialRequestId"
+                         FROM (
+                             SELECT event."SourceLegacyId" AS "SourceId", event."OrganizationId", event."CommercialRequestId"
+                             FROM "ProposalTimelineEvents" event
+                             WHERE event."SourceLegacyId" IS NOT NULL
+                             UNION ALL
+                             SELECT item."SourceId", item."OrganizationId", item."CommercialRequestId"
+                             FROM "ProposalLegacyQuarantine" item
+                         ) destination)
+                        UNION ALL
+                        (SELECT destination."SourceId", destination."OrganizationId", destination."CommercialRequestId"
+                         FROM (
+                             SELECT event."SourceLegacyId" AS "SourceId", event."OrganizationId", event."CommercialRequestId"
+                             FROM "ProposalTimelineEvents" event
+                             WHERE event."SourceLegacyId" IS NOT NULL
+                             UNION ALL
+                             SELECT item."SourceId", item."OrganizationId", item."CommercialRequestId"
+                             FROM "ProposalLegacyQuarantine" item
+                         ) destination
+                         EXCEPT
+                         SELECT activity."Id", activity."OrganizationId", activity."CommercialRequestId"
+                         FROM "CommercialActivities" activity)
+                    ) THEN
+                        RAISE EXCEPTION 'Proposal history migration source identity reconciliation failed.';
+                    END IF;
+
+                    IF EXISTS (
+                        SELECT 1
+                        FROM "CommercialActivities" activity
+                        LEFT JOIN "ProposalTimelineEvents" event
+                          ON event."SourceLegacyId" = activity."Id"
+                        LEFT JOIN "ProposalLegacyQuarantine" item
+                          ON item."SourceId" = activity."Id"
+                        WHERE (
+                            EXISTS (
+                                SELECT 1 FROM "Organizations" organization
+                                WHERE organization."Id" = activity."OrganizationId")
+                            AND EXISTS (
+                                SELECT 1 FROM "CommercialRequests" request
+                                WHERE request."OrganizationId" = activity."OrganizationId"
+                                  AND request."Id" = activity."CommercialRequestId")
+                            AND EXISTS (
+                                SELECT 1 FROM "AspNetUsers" actor
+                                WHERE actor."OrganizationId" = activity."OrganizationId"
+                                  AND actor."Id" = activity."ActorUserId")
+                            AND (
+                                event."SourceLegacyId" IS NULL
+                                OR item."SourceId" IS NOT NULL
+                                OR event."Id" IS DISTINCT FROM activity."Id"
+                                OR event."OrganizationId" IS DISTINCT FROM activity."OrganizationId"
+                                OR event."CommercialRequestId" IS DISTINCT FROM activity."CommercialRequestId"
+                                OR event."ActorType" IS DISTINCT FROM 'Human'
+                                OR event."ActorUserId" IS DISTINCT FROM activity."ActorUserId"
+                                OR event."SystemCode" IS NOT NULL
+                                OR event."EventType" IS DISTINCT FROM 'LegacyActivity'
+                                OR event."OccurredAtUtc" IS DISTINCT FROM activity."OccurredAtUtc"
+                                OR event."OccurredAtKnown" IS DISTINCT FROM TRUE
+                                OR event."FromStatus" IS NOT NULL
+                                OR event."ToStatus" IS NOT NULL
+                                OR event."ReasonId" IS NOT NULL
+                                OR event."ReasonLabelSnapshot" IS NOT NULL
+                                OR event."ActivityType" IS DISTINCT FROM activity."EventType"
+                                OR event."Text" IS DISTINCT FROM activity."Description")
+                        ) OR (
+                            (NOT EXISTS (
+                                SELECT 1 FROM "Organizations" organization
+                                WHERE organization."Id" = activity."OrganizationId")
+                             OR NOT EXISTS (
+                                SELECT 1 FROM "CommercialRequests" request
+                                WHERE request."OrganizationId" = activity."OrganizationId"
+                                  AND request."Id" = activity."CommercialRequestId")
+                             OR NOT EXISTS (
+                                SELECT 1 FROM "AspNetUsers" actor
+                                WHERE actor."OrganizationId" = activity."OrganizationId"
+                                  AND actor."Id" = activity."ActorUserId"))
+                            AND (
+                                event."SourceLegacyId" IS NOT NULL
+                                OR item."SourceId" IS NULL
+                                OR item."OrganizationId" IS DISTINCT FROM activity."OrganizationId"
+                                OR item."CommercialRequestId" IS DISTINCT FROM activity."CommercialRequestId"
+                                OR item."ActorUserId" IS DISTINCT FROM activity."ActorUserId"
+                                OR item."EventType" IS DISTINCT FROM activity."EventType"
+                                OR item."Description" IS DISTINCT FROM activity."Description"
+                                OR item."OccurredAtUtc" IS DISTINCT FROM activity."OccurredAtUtc"
+                                OR item."QuarantineReason" IS DISTINCT FROM 'Vínculo legado sem organização, proposta ou ator correspondente.'))
+                    ) THEN
+                        RAISE EXCEPTION 'Proposal history migration row/link reconciliation failed.';
+                    END IF;
+
+                    IF EXISTS (
+                        WITH expected_sequences AS (
+                            SELECT activity."Id", activity."OrganizationId", activity."CommercialRequestId",
+                                   row_number() OVER (
+                                       PARTITION BY activity."OrganizationId", activity."CommercialRequestId"
+                                       ORDER BY activity."OccurredAtUtc", activity."Id") AS expected_sequence
+                            FROM "CommercialActivities" activity
+                            WHERE EXISTS (
+                                SELECT 1 FROM "Organizations" organization
+                                WHERE organization."Id" = activity."OrganizationId")
+                              AND EXISTS (
+                                SELECT 1 FROM "CommercialRequests" request
+                                WHERE request."OrganizationId" = activity."OrganizationId"
+                                  AND request."Id" = activity."CommercialRequestId")
+                              AND EXISTS (
+                                SELECT 1 FROM "AspNetUsers" actor
+                                WHERE actor."OrganizationId" = activity."OrganizationId"
+                                  AND actor."Id" = activity."ActorUserId")
+                        )
+                        SELECT 1
+                        FROM expected_sequences expected
+                        JOIN "ProposalTimelineEvents" event ON event."SourceLegacyId" = expected."Id"
+                        WHERE event."Sequence" IS DISTINCT FROM expected.expected_sequence
+                    ) THEN
+                        RAISE EXCEPTION 'Proposal history migration sequence reconciliation failed.';
+                    END IF;
+
+                    IF EXISTS (
+                        SELECT 1
+                        FROM "ProposalTimelineEvents" event
+                        LEFT JOIN "CommercialActivities" activity
+                          ON activity."Id" = event."SourceLegacyId"
+                        WHERE event."SourceLegacyId" IS NOT NULL
+                          AND (activity."Id" IS NULL
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM "CommercialRequests" request
+                                   WHERE request."OrganizationId" = event."OrganizationId"
+                                     AND request."Id" = event."CommercialRequestId")
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM "AspNetUsers" actor
+                                   WHERE actor."OrganizationId" = event."OrganizationId"
+                                     AND actor."Id" = event."ActorUserId"))
+                    ) OR EXISTS (
+                        SELECT 1
+                        FROM "ProposalLegacyQuarantine" item
+                        LEFT JOIN "CommercialActivities" activity ON activity."Id" = item."SourceId"
+                        WHERE activity."Id" IS NULL
+                    ) THEN
+                        RAISE EXCEPTION 'Proposal history migration contains orphan destination links.';
+                    END IF;
+
+                    IF EXISTS (
+                        WITH source_counts AS (
+                            SELECT activity."OrganizationId", activity."CommercialRequestId", count(*) AS source_count
+                            FROM "CommercialActivities" activity
+                            GROUP BY activity."OrganizationId", activity."CommercialRequestId"
+                        ), destination_counts AS (
+                            SELECT destination."OrganizationId", destination."CommercialRequestId",
+                                   sum(destination.migrated_count) AS migrated_count,
+                                   sum(destination.quarantined_count) AS quarantined_count
+                            FROM (
+                                SELECT event."OrganizationId", event."CommercialRequestId", count(*) AS migrated_count,
+                                       0::bigint AS quarantined_count
+                                FROM "ProposalTimelineEvents" event
+                                WHERE event."SourceLegacyId" IS NOT NULL
+                                GROUP BY event."OrganizationId", event."CommercialRequestId"
+                                UNION ALL
+                                SELECT item."OrganizationId", item."CommercialRequestId", 0::bigint, count(*)
+                                FROM "ProposalLegacyQuarantine" item
+                                GROUP BY item."OrganizationId", item."CommercialRequestId"
+                            ) destination
+                            GROUP BY destination."OrganizationId", destination."CommercialRequestId"
+                        )
+                        SELECT 1
+                        FROM source_counts source
+                        FULL JOIN destination_counts destination
+                          USING ("OrganizationId", "CommercialRequestId")
+                        WHERE coalesce(source.source_count, 0)
+                              <> coalesce(destination.migrated_count, 0) + coalesce(destination.quarantined_count, 0)
+                    ) THEN
+                        RAISE EXCEPTION 'Proposal history migration per-request reconciliation failed.';
+                    END IF;
 
                     INSERT INTO "ProposalHistoryMigrationReconciliations" (
                         "OrganizationId", "SourceCount", "MigratedCount", "QuarantinedCount", "ReconciledAtUtc")
