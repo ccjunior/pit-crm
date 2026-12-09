@@ -5,6 +5,9 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using PitCrm.Application.Proposals;
+using PitCrm.Domain.Customers;
+using PitCrm.Domain.Demands;
+using PitCrm.Domain.Locations;
 using PitCrm.Domain.Organizations;
 using PitCrm.Domain.Proposals;
 using PitCrm.Infrastructure.Demands;
@@ -17,6 +20,145 @@ namespace PitCrm.Api.Tests;
 [Collection("PostgreSQL integration")]
 public sealed class ProposalRetentionIntegrationTests
 {
+    [Fact]
+    public async Task Record_events_reject_terminal_archived_and_discarded_requests_but_allow_reopened_requests()
+    {
+        await WithIsolatedDatabaseAsync(async (dbContext, services) =>
+        {
+            var (organizationId, actorId) = await CreateOrganizationAndUserAsync(dbContext, services);
+            var now = DateTimeOffset.UtcNow;
+            var archivedRequest = CreateRequest(organizationId, actorId, "SOL-2026-0001", now);
+            var discardedRequest = CreateRequest(organizationId, actorId, "SOL-2026-0002", now);
+            dbContext.CommercialRequests.AddRange(archivedRequest, discardedRequest);
+
+            var archivedCycle = new ProposalRetentionCycle(organizationId, archivedRequest.Id, 1,
+                now.AddYears(-3), now.AddYears(-1), closedAtKnown: true);
+            archivedCycle.Archive(now.AddDays(-10), now.AddDays(20));
+            var discardedCycle = new ProposalRetentionCycle(organizationId, discardedRequest.Id, 1,
+                now.AddYears(-3), now.AddYears(-1), closedAtKnown: true);
+            discardedCycle.Archive(now.AddDays(-40), now.AddDays(-10));
+            discardedCycle.Discard();
+            dbContext.ProposalRetentionCycles.AddRange(archivedCycle, discardedCycle);
+            dbContext.ProposalTimelineArchives.Add(new ProposalTimelineArchive(organizationId,
+                archivedRequest.Id, 1, "[]", now.AddDays(-10), now.AddDays(20)));
+            await dbContext.SaveChangesAsync();
+            await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "CommercialRequests" SET "Status" = {CommercialRequest.Approved}
+                WHERE "OrganizationId" = {organizationId}
+                    AND "Id" IN ({archivedRequest.Id}, {discardedRequest.Id})
+                """);
+            dbContext.ChangeTracker.Clear();
+
+            var historyStore = new PersistenceProposalHistoryStore(dbContext,
+                new PersistenceProposalStore(dbContext, new PersistenceDemandDraftStore(dbContext)));
+            foreach (var requestId in new[] { archivedRequest.Id, discardedRequest.Id })
+            {
+                var activity = await historyStore.RecordActivityAsync(organizationId, requestId, actorId,
+                    Guid.CreateVersion7(), new ProposalActivityInput("Ligação", "Atividade bloqueada", []),
+                    now, CancellationToken.None);
+                Assert.Equal(ProposalFailure.InvalidState, activity.Failure);
+                var comment = await historyStore.RecordCommentAsync(organizationId, requestId, actorId,
+                    Guid.CreateVersion7(), new ProposalActivityInput(null, "Comentário bloqueado", []),
+                    now, CancellationToken.None);
+                Assert.Equal(ProposalFailure.InvalidState, comment.Failure);
+            }
+
+            foreach (var requestId in new[] { archivedRequest.Id, discardedRequest.Id })
+            {
+                dbContext.ChangeTracker.Clear();
+                var reopened = await new PersistenceProposalStore(dbContext,
+                        new PersistenceDemandDraftStore(dbContext))
+                    .CreateRevisionAsync(organizationId, requestId, actorId,
+                        new CreateProposalRevisionInput(1, [new ProposalItemInput("Nova revisão", 250m)], null, null),
+                        now, CancellationToken.None);
+                Assert.Equal(ProposalFailure.None, reopened.Failure);
+                dbContext.ChangeTracker.Clear();
+
+                var activity = await new PersistenceProposalHistoryStore(dbContext,
+                        new PersistenceProposalStore(dbContext, new PersistenceDemandDraftStore(dbContext)))
+                    .RecordActivityAsync(organizationId, requestId, actorId, Guid.CreateVersion7(),
+                        new ProposalActivityInput("Ligação", "Atividade após reabertura", []),
+                        now, CancellationToken.None);
+                Assert.Equal(ProposalFailure.None, activity.Failure);
+                var comment = await new PersistenceProposalHistoryStore(dbContext,
+                        new PersistenceProposalStore(dbContext, new PersistenceDemandDraftStore(dbContext)))
+                    .RecordCommentAsync(organizationId, requestId, actorId, Guid.CreateVersion7(),
+                        new ProposalActivityInput(null, "Comentário após reabertura", []),
+                        now, CancellationToken.None);
+                Assert.Equal(ProposalFailure.None, comment.Failure);
+            }
+
+            Assert.Equal(4, await dbContext.ProposalTimelineEvents.CountAsync(value =>
+                value.OrganizationId == organizationId
+                && (value.EventType == ProposalHistoryEventTypes.ActivityRecorded
+                    || value.EventType == ProposalHistoryEventTypes.CommentAdded)));
+        });
+    }
+
+    [Fact]
+    public async Task Timeline_reads_use_postgres_clock_before_at_and_after_archive_cutoff()
+    {
+        await WithIsolatedDatabaseAsync(async (dbContext, services) =>
+        {
+            var (organizationId, actorId) = await CreateOrganizationAndUserAsync(dbContext, services);
+            var now = await dbContext.Database.SqlQuery<DateTimeOffset>($"SELECT clock_timestamp() AS \"Value\"")
+                .SingleAsync();
+            var customerId = Guid.NewGuid();
+            var locationId = Guid.NewGuid();
+            dbContext.Customers.Add(new Customer(customerId, organizationId, actorId, "Cliente sintético",
+                null, null, null, null, null, null, null, now));
+            dbContext.CustomerLocations.Add(new CustomerLocation(locationId, organizationId, customerId,
+                actorId, "Local sintético", "Rua de teste, 1", null, null, null, null, now));
+
+            var cutoffs = new[] { now.AddMinutes(1), now, now.AddMinutes(-1) };
+            var requests = new List<CommercialRequest>();
+            var demands = new List<Demand>();
+            for (var index = 0; index < cutoffs.Length; index++)
+            {
+                var requestId = Guid.NewGuid();
+                var request = new CommercialRequest(requestId, organizationId, actorId,
+                    $"SOL-2026-{index + 1:0000}", null, "Proposta sintética", null, null, null,
+                    actorId, "E-mail", "Proposta para teste de cutoff", now);
+                var revision = new ProposalRevision(Guid.NewGuid(), organizationId, requestId, 1, actorId,
+                    [("Item sintético", 100m)], null, null, now);
+                var demand = new Demand(Guid.NewGuid(), organizationId, customerId, locationId, actorId, actorId,
+                    "Demanda sintética para timeline", "E-mail", null, null, now, revision.Id);
+                demand.AssignReferenceNumber(index + 1);
+                requests.Add(request);
+                demands.Add(demand);
+                dbContext.CommercialRequests.Add(request);
+                dbContext.ProposalRevisions.Add(revision);
+                dbContext.Demands.Add(demand);
+                dbContext.ProposalTimelineEvents.Add(new ProposalTimelineEvent(Guid.NewGuid(), organizationId,
+                    request.Id, 1, ProposalHistoryEventTypes.ActivityRecorded, ProposalHistoryActorTypes.Human,
+                    actorId, null, now.AddSeconds(-1), activityType: "Ligação", text: "Evento sintético"));
+                dbContext.ProposalRetentionCycles.Add(new ProposalRetentionCycle(organizationId, request.Id, 1,
+                    now.AddYears(-3), cutoffs[index], closedAtKnown: true));
+            }
+            await dbContext.SaveChangesAsync();
+            await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "CommercialRequests" SET "Status" = {CommercialRequest.Approved}
+                WHERE "OrganizationId" = {organizationId}
+                """);
+            dbContext.ChangeTracker.Clear();
+
+            var historyStore = new PersistenceProposalHistoryStore(dbContext,
+                new PersistenceProposalStore(dbContext, new PersistenceDemandDraftStore(dbContext)));
+            var expectedCounts = new[] { 1, 0, 0 };
+            for (var index = 0; index < cutoffs.Length; index++)
+            {
+                var timeline = await historyStore.GetTimelineAsync(organizationId, requests[index].Id,
+                    1, 20, CancellationToken.None);
+                Assert.NotNull(timeline);
+                Assert.Equal(expectedCounts[index], timeline.TotalCount);
+                var operatorTimeline = await historyStore.GetOperatorTimelineAsync(organizationId, demands[index].Id,
+                    1, 20, CancellationToken.None);
+                Assert.NotNull(operatorTimeline);
+                Assert.Equal(expectedCounts[index], operatorTimeline.TotalCount);
+            }
+        });
+    }
+
     [Fact]
     public async Task Retention_worker_archives_restores_and_discards_due_timelines()
     {

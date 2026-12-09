@@ -20,11 +20,11 @@ public sealed class PersistenceProposalHistoryStore(PitCrmDbContext dbContext, I
             value.OrganizationId == organizationId && value.Id == requestId, cancellationToken);
         if (!requestExists) return null;
 
-        var now = DateTimeOffset.UtcNow;
         var latestCycle = await dbContext.ProposalRetentionCycles.AsNoTracking()
             .Where(value => value.OrganizationId == organizationId && value.CommercialRequestId == requestId)
             .OrderByDescending(value => value.Generation).FirstOrDefaultAsync(cancellationToken);
-        if (latestCycle is { State: "Active" } && now >= latestCycle.ArchiveAtUtc)
+        if (latestCycle is { State: "Active" }
+            && await GetDatabaseUtcNowAsync(cancellationToken) >= latestCycle.ArchiveAtUtc)
             return new ProposalHistoryPageDto([], page, pageSize, 0);
         var events = dbContext.ProposalTimelineEvents.AsNoTracking()
             .Where(value => value.OrganizationId == organizationId && value.CommercialRequestId == requestId);
@@ -47,7 +47,8 @@ public sealed class PersistenceProposalHistoryStore(PitCrmDbContext dbContext, I
         var latestCycle = await dbContext.ProposalRetentionCycles.AsNoTracking()
             .Where(value => value.OrganizationId == organizationId && value.CommercialRequestId == requestId)
             .OrderByDescending(value => value.Generation).FirstOrDefaultAsync(cancellationToken);
-        if (latestCycle is { State: "Active" } && DateTimeOffset.UtcNow >= latestCycle.ArchiveAtUtc)
+        if (latestCycle is { State: "Active" }
+            && await GetDatabaseUtcNowAsync(cancellationToken) >= latestCycle.ArchiveAtUtc)
             return new ProposalOperatorHistoryPageDto([], page, pageSize, 0);
         var query = dbContext.ProposalTimelineEvents.AsNoTracking().Where(value =>
             value.OrganizationId == organizationId && value.CommercialRequestId == requestId);
@@ -352,7 +353,19 @@ public sealed class PersistenceProposalHistoryStore(PitCrmDbContext dbContext, I
         await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
         if (!await LockRequestAsync(organizationId, requestId, cancellationToken))
             return new ProposalHistoryWriteResult(null, ProposalFailure.NotFound);
+        var request = await dbContext.CommercialRequests.SingleOrDefaultAsync(value =>
+            value.OrganizationId == organizationId && value.Id == requestId, cancellationToken);
+        if (request is null) return new ProposalHistoryWriteResult(null, ProposalFailure.NotFound);
         var dbNow = await GetDatabaseUtcNowAsync(cancellationToken);
+        if (IsClosedStatus(request.Status))
+        {
+            var latestCycle = await dbContext.ProposalRetentionCycles.AsNoTracking()
+                .Where(value => value.OrganizationId == organizationId && value.CommercialRequestId == requestId)
+                .OrderByDescending(value => value.Generation).FirstOrDefaultAsync(cancellationToken);
+            if (latestCycle is { State: "Archived" or "Discarded" }
+                || latestCycle is { State: "Active" } && dbNow >= latestCycle.ArchiveAtUtc)
+                return new ProposalHistoryWriteResult(null, ProposalFailure.InvalidState);
+        }
         if (!TryValidateKey(idempotencyKey, dbNow, out var keyTime))
             return new ProposalHistoryWriteResult(null, ProposalFailure.InvalidData);
         var normalizedMentions = (input.MentionedUserIds ?? []).Distinct().Order().ToArray();
