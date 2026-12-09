@@ -1,10 +1,10 @@
 # Estado do projeto
 
-Atualizado em 22/11/2026.
+Atualizado em 08/12/2026.
 
 ## Situação
 
-Em 22/11/2026, o usuário confirmou concluir a validação da T26 e, em seguida, ampliar o Comercial conforme as etapas do [documento 09](../docs/09-ESPECIFICACAO-MODULO-COMERCIAL.md). A autorização abrange a evolução gradual; regras ainda abertas de alçadas, evidências, permissões e integração requerem detalhamento conforme a etapa. O relatório preliminar do legado e o plano sequenciado estão no mesmo documento.
+Em 09/12/2026, a AC-T03 está na `main` pelas PRs #5 e #6, com fuso fixo `America/Sao_Paulo` e sem lembretes nesta etapa; seu card permanece Em revisão, com inspeção mobile pendente. Na AC-T05, a PR #8 está na `main`; as PRs #7 e #9 foram mescladas em branches de backend, ainda fora da `main`. A branch `integration/ac-t05-main` parte de `origin/main` e reúne o backend AC-T05 com a correção do índice EF e os testes de integração. Nesta retomada, a suíte backend passou 42/42 em PostgreSQL 18.4 descartável em tmpfs, o EF não detectou mudanças pendentes e o script idempotente de migrations foi gerado e conferido. A branch será enviada em PR draft para revisão técnica; não houve migration no schema público, merge, deploy ou alteração do Trello. Testes Angular 68/68 e build de 415,51 kB são resultados anteriores reportados pelo Tech Lead, não reexecutados nesta retomada. A inspeção autenticada mobile AC-T03 e o aceite integrado AC-T05 seguem pendentes; ver [verificação](features/acompanhamento-comercial/verification.md). O estado detalhado e o plano do Comercial seguem no [documento 09](../docs/09-ESPECIFICACAO-MODULO-COMERCIAL.md).
 
 A próxima etapa foi detalhada em [acompanhamento comercial](features/acompanhamento-comercial/spec.md), com [tarefas e dependências](features/acompanhamento-comercial/tasks.md). A especificação identifica critérios de aceite e decisões de produto ainda abertas. A conferência manual da fila de rascunhos como Operador e a inspeção em dispositivo touch ficam registradas como pendências para a validação integrada ao concluir o módulo Comercial completo; não bloqueiam o início da próxima etapa.
 
