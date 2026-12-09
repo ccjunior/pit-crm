@@ -3,6 +3,7 @@
 **Data:** 09/12/2026
 **Branch local:** `integration/ac-t05-main`
 **Base:** `origin/main` (`cac89e0`) + `origin/feat/ac-t05-history-events` (`ca72e6e`)
+**PR:** [#10, draft para revisão técnica](https://github.com/ccjunior/pit-crm/pull/10)
 
 ## Composição
 
