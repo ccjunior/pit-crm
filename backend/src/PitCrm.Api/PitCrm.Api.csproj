@@ -9,6 +9,10 @@
     <ProjectReference Include="..\PitCrm.Infrastructure\PitCrm.Infrastructure.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="PitCrm.Api.Tests" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>

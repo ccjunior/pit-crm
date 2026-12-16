@@ -419,3 +419,13 @@ app-demands-home .demand-drawer {width:100vw; padding:.9rem;}
 app-demands-home .detail-list {grid-template-columns:1fr;}
 app-demands-home .detail-wide {grid-column:auto;}
 }
+/* AC-T03: detalhes das propostas em cartões no mobile, sem deslizar a tabela de lado. */
+.proposals-page .proposal-mobile-list{display:none;list-style:none;margin:0;padding:0}
+.proposals-page .mobile-card-heading,.proposals-page .mobile-card-meta,.proposals-page .mobile-card-next-action{display:flex;align-items:flex-start;justify-content:space-between;gap:.65rem}
+.proposals-page .mobile-card-heading strong{font-size:.88rem}
+.proposals-page .mobile-card-heading small,.proposals-page .mobile-card-meta span,.proposals-page .mobile-card-next-action small{color:var(--brand-muted);font-size:.7rem}
+.proposals-page .proposal-card.proposal-mobile-card span.mobile-card-description{color:#444640;font-size:.78rem;line-height:1.45;overflow-wrap:anywhere}
+.proposals-page .mobile-card-meta{font-size:.75rem}
+.proposals-page .mobile-card-meta strong,.proposals-page .mobile-card-next-action strong{min-width:0;text-align:right;overflow-wrap:anywhere}
+.proposals-page .mobile-card-next-action{border-top:1px solid #efefeb;padding-top:.55rem;font-size:.76rem}
+@media(max-width:720px){.proposals-page .pipeline-panel .proposal-table-scroll{display:none}.proposals-page .proposal-mobile-list{display:block}.proposals-page .proposal-card.proposal-mobile-card{margin:0}.proposals-page .proposal-mobile-list li+li{margin-top:.65rem}.proposals-page .pipeline-panel .kanban{flex-direction:column}.proposals-page .pipeline-panel .kanban-column{width:100%;flex-basis:auto}}
