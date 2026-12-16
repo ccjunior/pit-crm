@@ -636,7 +636,7 @@ public sealed class CustomersApiTests
             Assert.Equal(HttpStatusCode.BadRequest,
                 (await adminClient.GetAsync("/api/customers?page=1&pageSize=101")).StatusCode);
 
-            await VerifyCommercialConversionAsync(managerClient, operatorClient, foreignClient, created.Id, location.Id);
+            await VerifyCommercialConversionAsync(adminClient, managerClient, operatorClient, foreignClient, created.Id, location.Id);
             await VerifyProspectRevisionAsync(managerClient, operatorClient, created.Id, location.Id);
         }
         finally
@@ -650,8 +650,8 @@ public sealed class CustomersApiTests
         }
     }
 
-    private static async Task VerifyCommercialConversionAsync(HttpClient manager, HttpClient operatorClient,
-        HttpClient otherOrganization, Guid customerId, Guid locationId)
+    private static async Task VerifyCommercialConversionAsync(HttpClient administrator, HttpClient manager,
+        HttpClient operatorClient, HttpClient otherOrganization, Guid customerId, Guid locationId)
     {
         var managerSession = await manager.GetFromJsonAsync<JsonElement>("/api/auth/me");
         var responsibleUserId = managerSession.GetProperty("id").GetGuid();
@@ -720,7 +720,7 @@ public sealed class CustomersApiTests
         unassigned.EnsureSuccessStatusCode();
         var unassignedProposal = (await unassigned.Content.ReadFromJsonAsync<ProposalDetailsDto>())!;
         Assert.Equal($"{yearPrefix}0002", unassignedProposal.Number);
-        using var evaluationWithoutAssignment = await PostJsonAsync(manager,
+        using var evaluationWithoutAssignment = await PostStatusJsonAsync(manager,
             $"/api/proposals/{unassignedProposal.Id}/status",
             new { unassignedProposal.Version, status = CommercialRequest.Evaluating });
         Assert.Equal(HttpStatusCode.BadRequest, evaluationWithoutAssignment.StatusCode);
@@ -736,7 +736,7 @@ public sealed class CustomersApiTests
         assigned.EnsureSuccessStatusCode();
         unassignedProposal = (await assigned.Content.ReadFromJsonAsync<ProposalDetailsDto>())!;
         Assert.Equal(responsibleUserId, unassignedProposal.ResponsibleUserId);
-        using var evaluationAfterAssignment = await PostJsonAsync(manager,
+        using var evaluationAfterAssignment = await PostStatusJsonAsync(manager,
             $"/api/proposals/{unassignedProposal.Id}/status",
             new { unassignedProposal.Version, status = CommercialRequest.Evaluating });
         evaluationAfterAssignment.EnsureSuccessStatusCode();
@@ -780,17 +780,69 @@ public sealed class CustomersApiTests
         using var foreignUpdate = await PutJsonAsync(otherOrganization, proposalPath,
             new { proposal.Version, customerId, origin = "E-mail", description = "Tentativa cruzada" });
         Assert.Equal(HttpStatusCode.NotFound, foreignUpdate.StatusCode);
-        using var foreignStatus = await PostJsonAsync(otherOrganization, proposalPath + "/status",
+        using var foreignStatus = await PostStatusJsonAsync(otherOrganization, proposalPath + "/status",
             new { proposal.Version, status = CommercialRequest.Evaluating });
         Assert.Equal(HttpStatusCode.NotFound, foreignStatus.StatusCode);
-        using var operatorStatus = await PostJsonAsync(operatorClient, proposalPath + "/status",
+        using var operatorStatus = await PostStatusJsonAsync(operatorClient, proposalPath + "/status",
             new { proposal.Version, status = CommercialRequest.Evaluating });
         Assert.Equal(HttpStatusCode.Forbidden, operatorStatus.StatusCode);
 
-        using var evaluated = await PostJsonAsync(manager, proposalPath + "/status",
+        using var evaluated = await PostStatusJsonAsync(manager, proposalPath + "/status",
             new { proposal.Version, status = CommercialRequest.Evaluating });
         evaluated.EnsureSuccessStatusCode();
         proposal = (await evaluated.Content.ReadFromJsonAsync<ProposalDetailsDto>())!;
+
+        var auditPath = $"/api/proposals/{proposal.Id}/audit";
+        var grantPath = $"/api/organization/permission-grants/{AuthorizationPolicies.ViewProposalAuditGrant}/{responsibleUserId}";
+        using var managerGrant = await PutJsonAsync(manager, grantPath, new { justification = "Teste de acesso" });
+        Assert.Equal(HttpStatusCode.Forbidden, managerGrant.StatusCode);
+        using var crossOrganizationGrant = await PutJsonAsync(otherOrganization, grantPath,
+            new { justification = "Teste de isolamento" });
+        Assert.Equal(HttpStatusCode.NotFound, crossOrganizationGrant.StatusCode);
+        using var managerAuditBeforeGrant = await manager.GetAsync(auditPath);
+        Assert.Equal(HttpStatusCode.Forbidden, managerAuditBeforeGrant.StatusCode);
+        using var grant = await PutJsonAsync(administrator, grantPath,
+            new { justification = "Gestor precisa consultar a auditoria da proposta" });
+        Assert.Equal(HttpStatusCode.NoContent, grant.StatusCode);
+        using var managerAuditAfterGrant = await manager.GetAsync(auditPath);
+        Assert.Equal(HttpStatusCode.OK, managerAuditAfterGrant.StatusCode);
+        using var foreignAudit = await otherOrganization.GetAsync(auditPath);
+        Assert.Equal(HttpStatusCode.Forbidden, foreignAudit.StatusCode);
+        using var revoke = await PostJsonAsync(administrator, grantPath + "/revoke",
+            new { justification = "Encerramento do teste de acesso" });
+        Assert.Equal(HttpStatusCode.NoContent, revoke.StatusCode);
+        using var managerAuditAfterRevoke = await manager.GetAsync(auditPath);
+        Assert.Equal(HttpStatusCode.Forbidden, managerAuditAfterRevoke.StatusCode);
+
+        var idempotencyKey = Guid.CreateVersion7();
+        var activityPath = proposalPath + "/activities";
+        var activity = new { type = "Ligação", text = "Retorno sobre a proposta", mentionedUserIds = Array.Empty<Guid>() };
+        var concurrentEvents = await Task.WhenAll(
+            PostIdempotentJsonAsync(manager, activityPath, activity, idempotencyKey),
+            PostIdempotentJsonAsync(manager, activityPath, activity, idempotencyKey));
+        try
+        {
+            Assert.All(concurrentEvents, response => Assert.Equal(HttpStatusCode.Created, response.StatusCode));
+            var eventDtos = await Task.WhenAll(concurrentEvents.Select(response =>
+                response.Content.ReadFromJsonAsync<ProposalHistoryEventDto>()));
+            Assert.NotNull(eventDtos[0]);
+            Assert.NotNull(eventDtos[1]);
+            Assert.Equal(eventDtos[0]!.Id, eventDtos[1]!.Id);
+
+            using var conflictingReplay = await PostIdempotentJsonAsync(manager, activityPath,
+                new { type = "Ligação", text = "Payload diferente", mentionedUserIds = Array.Empty<Guid>() }, idempotencyKey);
+            Assert.Equal(HttpStatusCode.Conflict, conflictingReplay.StatusCode);
+
+            var timeline = await manager.GetFromJsonAsync<ProposalHistoryPageDto>(proposalPath + "/timeline");
+            Assert.NotNull(timeline);
+            Assert.Single(timeline.Items, item => item.Id == eventDtos[0]!.Id);
+            using var foreignTimeline = await otherOrganization.GetAsync(proposalPath + "/timeline");
+            Assert.Equal(HttpStatusCode.NotFound, foreignTimeline.StatusCode);
+        }
+        finally
+        {
+            foreach (var response in concurrentEvents) response.Dispose();
+        }
 
         using var foreignRevision = await PostJsonAsync(otherOrganization, proposalPath + "/revisions",
             new { proposal.Version, items = new[] { new { description = "Tentativa", amount = 1m } } });
@@ -880,7 +932,7 @@ public sealed class CustomersApiTests
         created.EnsureSuccessStatusCode();
         var proposal = (await created.Content.ReadFromJsonAsync<ProposalDetailsDto>())!;
         var path = $"/api/proposals/{proposal.Id}";
-        using var evaluated = await PostJsonAsync(manager, path + "/status",
+        using var evaluated = await PostStatusJsonAsync(manager, path + "/status",
             new { proposal.Version, status = CommercialRequest.Evaluating });
         evaluated.EnsureSuccessStatusCode();
         proposal = (await evaluated.Content.ReadFromJsonAsync<ProposalDetailsDto>())!;
@@ -993,6 +1045,25 @@ public sealed class CustomersApiTests
         var token = await GetCsrfTokenAsync(client);
         using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
         request.Headers.Add("X-CSRF-TOKEN", token);
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<HttpResponseMessage> PostStatusJsonAsync(HttpClient client, string path, object body)
+    {
+        var token = await GetCsrfTokenAsync(client);
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+        request.Headers.Add("X-CSRF-TOKEN", token);
+        request.Headers.Add("Idempotency-Key", Guid.CreateVersion7().ToString());
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<HttpResponseMessage> PostIdempotentJsonAsync(HttpClient client, string path,
+        object body, Guid idempotencyKey)
+    {
+        var token = await GetCsrfTokenAsync(client);
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+        request.Headers.Add("X-CSRF-TOKEN", token);
+        request.Headers.Add("Idempotency-Key", idempotencyKey.ToString());
         return await client.SendAsync(request);
     }
 
