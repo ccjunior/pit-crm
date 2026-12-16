@@ -56,7 +56,7 @@ public static class ProposalEndpoints
             responsibleUserId, NormalizeOrigin(origin), overdueFor?.ToLowerInvariant(), from, to,
             customerDeadlineFrom, customerDeadlineTo, internalDeadlineFrom, internalDeadlineTo,
             nextActionFromUtc, nextActionToUtc,
-            NormalizeSort(sortBy), !string.Equals(sortDirection, "asc", StringComparison.OrdinalIgnoreCase),
+            NormalizeSort(sortBy), IsSortAscending(sortDirection),
             currentPage, currentPageSize, LocalToday(), cancellationToken);
         return Results.Ok(result);
     }
@@ -94,7 +94,7 @@ public static class ProposalEndpoints
                 NormalizeOrigin(origin), overdueFor?.ToLowerInvariant(), from, to,
                 customerDeadlineFrom, customerDeadlineTo, internalDeadlineFrom, internalDeadlineTo,
                 nextActionFromUtc, nextActionToUtc,
-                NormalizeSort(sortBy), !string.Equals(sortDirection, "asc", StringComparison.OrdinalIgnoreCase), size, cursorMap,
+                NormalizeSort(sortBy), IsSortAscending(sortDirection), size, cursorMap,
                 LocalToday(), cancellationToken);
             return Results.Ok(result);
         }
@@ -192,6 +192,9 @@ public static class ProposalEndpoints
         "number" => "number",
         _ => "updatedAtUtc",
     };
+
+    internal static bool IsSortAscending(string? sortDirection) =>
+        string.Equals(sortDirection, "asc", StringComparison.OrdinalIgnoreCase);
 
     private static void ValidateTrackingRanges(DateOnly? customerFrom, DateOnly? customerTo,
         DateOnly? internalFrom, DateOnly? internalTo, DateTimeOffset? actionFrom, DateTimeOffset? actionTo,
